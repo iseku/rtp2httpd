@@ -41,3 +41,6 @@ ikuai-support/dist/
 
 # Cloudflare Wrangler
 .wrangler/
+
+# Personal OpenWrt binary artifacts
+rtp2httpd-openwrt-*

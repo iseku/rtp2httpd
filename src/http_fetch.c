@@ -1,4 +1,5 @@
 #include "http_fetch.h"
+#include "configuration.h"
 #include "connection.h"
 #include "poller.h"
 #include "utils.h"
@@ -19,13 +20,15 @@ typedef struct {
   const char *name;
   const char *options;     /* ends with the flag that takes the timeout */
   const char *output_flag; /* flag that takes the output file */
+  const char *ua_option;   /* option that sets the User-Agent, NULL if unsupported */
+  int ua_option_takes_arg; /* 1: option and value are separate args; 0: value joined with '=' */
 } http_fetch_tool_t;
 
 /* Tools in order of preference */
 static const http_fetch_tool_t fetch_tools[] = {
-    {"curl", "-L -f -s -S -k --connect-timeout 10 --max-time", "-o"},
-    {"uclient-fetch", "--no-check-certificate -q -T", "-O"},
-    {"wget", "--no-check-certificate -q -T", "-O"},
+    {"curl", "-L -f -s -S -k --connect-timeout 10 --max-time", "-o", "-A", 1},
+    {"uclient-fetch", "--no-check-certificate -q -T", "-O", "--header=User-Agent:", 1},
+    {"wget", "--no-check-certificate -q -T", "-O", "--user-agent=", 0},
 };
 
 /* Async HTTP fetch context */
@@ -128,6 +131,7 @@ static int shell_escape_single_quote(const char *input, char *output, size_t out
 static int build_fetch_command(char *buf, size_t bufsize, const char *url, const char *output_file, int timeout) {
   const http_fetch_tool_t *tool = detect_http_fetch_tool();
   char escaped_url[4096];
+  char ua_args[512] = "";
   int ret;
 
   if (!tool) {
@@ -141,8 +145,25 @@ static int build_fetch_command(char *buf, size_t bufsize, const char *url, const
     return -1;
   }
 
-  ret = snprintf(buf, bufsize, "%s %s %d %s '%s' '%s' 2>&1; echo \"EXIT_CODE:$?\"", tool->name, tool->options, timeout,
-                 tool->output_flag, output_file, escaped_url);
+  /* Use the configured upstream User-Agent if set (NULL/empty = tool default) */
+  if (config.http_proxy_user_agent && config.http_proxy_user_agent[0] && tool->ua_option) {
+    char escaped_ua[256] = "";
+    if (shell_escape_single_quote(config.http_proxy_user_agent, escaped_ua, sizeof(escaped_ua)) < 0) {
+      return -1;
+    }
+    if (tool->ua_option_takes_arg) {
+      if (snprintf(ua_args, sizeof(ua_args), "%s '%s'", tool->ua_option, escaped_ua) >= (int)sizeof(ua_args)) {
+        return -1;
+      }
+    } else {
+      if (snprintf(ua_args, sizeof(ua_args), "%s'%s'", tool->ua_option, escaped_ua) >= (int)sizeof(ua_args)) {
+        return -1;
+      }
+    }
+  }
+
+  ret = snprintf(buf, bufsize, "%s %s %d %s %s '%s' '%s' 2>&1; echo \"EXIT_CODE:$?\"", tool->name, tool->options,
+                 timeout, ua_args, tool->output_flag, output_file, escaped_url);
   if (ret < 0 || ret >= (int)bufsize) {
     logger(LOG_ERROR, "Fetch command too long for URL: %s", url);
     return -1;
@@ -296,7 +317,7 @@ static int http_fetch_finish(http_fetch_ctx_t *ctx, const char *path) {
 
 /* Spawn the fetch tool and register its output pipe. Returns 0 on success. */
 static int http_fetch_spawn(http_fetch_ctx_t *ctx, int epfd) {
-  char fetch_cmd[MAX_URL_LENGTH + 256];
+  char fetch_cmd[MAX_URL_LENGTH + 512];
   char temp_file[] = "/tmp/rtp2httpd_http_fetch_XXXXXX";
   int temp_fd = mkstemp(temp_file);
 
